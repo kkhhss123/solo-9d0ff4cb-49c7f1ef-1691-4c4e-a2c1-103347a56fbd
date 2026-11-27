@@ -19,6 +19,9 @@ services:
       - "8000:8000"
     environment:
       PYTHONUNBUFFERED: "1"
+      # 全部巡检合计可保留的“去重连接记录”上限；同次接入被多份巡检共用只算一条，
+      # 同号重接前后分开计数。也可运行时 GET/PUT /inspections/config 调整。
+      ECMP_INSPECTION_MAX_RECORDS: "${ECMP_INSPECTION_MAX_RECORDS:-1000}"
     healthcheck:
       test:
         - CMD

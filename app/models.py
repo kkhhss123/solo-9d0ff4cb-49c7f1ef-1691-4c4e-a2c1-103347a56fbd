@@ -174,3 +174,110 @@ class ResetRequest(BaseModel):
         validation_alias=AliasChoices("initial_table", "table"),
         description="可选：重置后使用的初始桶表（8 个 0..2）。",
     )
+    close_inspections: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "close_inspections", "reset_inspections", "clear_cursors"
+        ),
+        description=(
+            "默认 false：重置后已开巡检游标仍可重读原页（需求保证）。"
+            "true 时额外关闭全部巡检并释放名额（主要供测试隔离）。"
+        ),
+    )
+
+
+class InspectionCreate(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="ignore",
+        json_schema_extra={
+            "example": {"page_size": 2, "page": 1, "label": "值班巡检"}
+        },
+    )
+
+    page_size: int = Field(
+        default=20,
+        ge=1,
+        validation_alias=AliasChoices(
+            "page_size",
+            "pageSize",
+            "per_page",
+            "perPage",
+            "size",
+            "limit",
+            "page_limit",
+        ),
+        description="每页明细条数；开启后固定，翻页一直沿用。",
+    )
+    page: int = Field(
+        default=1,
+        validation_alias=AliasChoices(
+            "page", "page_no", "pageNo", "page_number", "pageNumber", "p"
+        ),
+        description="开启时一并返回的页码，1 基，默认第 1 页。",
+    )
+    page_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices("page_index", "pageIndex", "page_idx"),
+        description="0 基页码（与 page 二选一，主要兼容 0 基分页习惯）。",
+    )
+    inspection_id: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "inspection_id", "cursor_id", "cursor", "id", "name"
+        ),
+        description="一般省略，由服务端生成游标 ID；如需自定义可传入（冲突返回 409）。",
+    )
+    label: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("label", "note", "name_tag"),
+        description="可选备注，仅用于 /docs 走查展示。",
+    )
+
+
+class InspectionPageRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    page: int = Field(
+        default=1,
+        validation_alias=AliasChoices(
+            "page", "page_no", "pageNo", "page_number", "pageNumber", "p"
+        ),
+        description="要读取的页码，1 基。",
+    )
+    page_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices("page_index", "pageIndex", "page_idx"),
+        description="0 基页码。",
+    )
+    inspection_id: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("inspection_id", "cursor_id", "cursor", "id"),
+        description="RPC 风格 POST /inspections/page 时在 body 里给游标 ID。",
+    )
+
+
+class InspectionLimitRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="ignore",
+        json_schema_extra={"example": {"max_records": 100}},
+    )
+
+    max_records: Optional[int] = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices(
+            "max_records",
+            "inspection_record_limit",
+            "inspection_max_records",
+            "record_limit",
+            "limit",
+            "quota",
+            "inspection_quota",
+            "max_retained_records",
+        ),
+        description="全部巡检合计可保留的去重连接记录上限；同次接入被多巡检共用只算一条。",
+    )

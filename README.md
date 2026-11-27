@@ -119,6 +119,50 @@ curl -X POST "http://localhost:8000/rebalance?strict=true" \
   可能“快照算出来能过上限、生效时却超限”，此时照样保留原表
   （有确定性测试与 `plan_delay_ms` 演示）。
 
+### 巡检游标：同一时刻逐页核对出口
+
+值班员要逐页核对“同一时刻”的连接出口时，用巡检游标，避免翻页期间现网变动
+导致前后页对不上：
+
+```bash
+# 开启巡检并指定页大小：瞬间固化在用桶表 + 全部活动连接（按连接号自然排序）
+curl -X POST localhost:8000/inspections \
+  -H 'Content-Type: application/json' -d '{"page_size":20}'
+# -> { "inspection_id":"insp-0001-....", "total":.., "total_pages":..,
+#      "frozen_table":[...], "items":[ ...第1页明细... ], "quota":{...} }
+
+curl "localhost:8000/inspections/insp-0001-xxxx?page=2"   # 翻页/重读
+curl "localhost:8000/inspections/insp-0001-xxxx/pages/3" # 等价路径段页码
+curl -X DELETE localhost:8000/inspections/insp-0001-xxxx  # 关闭，游标立即失效
+```
+
+- **只生成请求页的明细**，每条列出 `connection_id`（连接号）、`bucket`（桶号）、
+  `egress_port` / `pinned_egress`（接入时固化出口）、`table_port`（固化桶表对该桶
+  给出的端口）以及 `exception` / `exception_flag`（**按这张固化桶表**算出的例外标记）。
+- 排序按连接号做**自然排序**（数字段按数值比较）：`C1,C2,C3,C10,C20`，
+  零填充编号与字典序一致。
+- 巡检持有的是**不可变快照**：之后连接增加/结束、**同号结束后重接**、改表甚至
+  `POST /reset`，用同一游标重读同一页仍是原内容（reset 默认不关闭巡检）。
+- **记录名额（可配置）**：环境变量 `ECMP_INSPECTION_MAX_RECORDS`
+  （别名 `INSPECTION_MAX_RECORDS` / `INSPECTION_QUOTA` 等），默认 1000；
+  也可用构造参数或运行时 `GET/PUT /inspections/config` 的 `max_records` 调整。
+  口径是“全部未关闭巡检合计保留的**去重接入记录**数”：
+  - **同一次接入**被多份巡检引用，全局只算一条（引用计数 `reference_total` 另计）；
+  - **同号重接**是新的接入会话，拿到新的 `record_id` / `generation`，与重接前
+    **分开计数**；
+  - 开启新巡检会原子地试算 `已保留 + 本快照中的新记录`，超过上限直接
+    **409 `inspection_quota_exceeded`**，不创建巡检、不加引用；并发开启在同一把
+    锁上串行核算，不会突破上限；
+  - 已开巡检不受调小上限影响，仍可一直翻页，接入/结束/改表照常；
+  - `DELETE /inspections/{id}` 关闭时引用 -1，**只释放引用归零（没有其他巡检
+    引用）的记录名额**；`GET /inspections/quota` 可看
+    `retained_records` / `reference_total` / 每条记录的引用数。
+- 路径/字段提供常见别名：`/cursors`、`/patrols`、`/inspection/{id}/items`、
+  `cursor`、`pageNo`、0 基 `page_index` 等，并同样挂在 `/api`、`/api/v1` 下。
+- 可运行 `python3 scripts/inspection_check.py`（纯标准库，针对已启动服务）
+  自检“同号重接 / 超额拒绝 / 关闭回收”，或 `bash scripts/inspection_demo.sh`
+  跑完整 curl 走查。
+
 ---
 
 ## 3. HTTP 接口一览
@@ -139,7 +183,14 @@ curl -X POST "http://localhost:8000/rebalance?strict=true" \
 | `POST /rebalance` | 求最少例外分配并按上限决定启用/保留 |
 | `POST /rehash`、`POST /change-table`、`POST /table/rebalance` | 改表别名 |
 | `GET /exceptions` | 当前例外连接清单与条数 |
-| `GET /state` | 全量状态（桶表、连接、例外矩阵） |
+| `POST /inspections` | 开启巡检游标：body `{"page_size":20,"page":1}`，固化桶表+活动连接并返回第 1 页（201；超额 409；别名 `/cursors`、`/patrols`） |
+| `GET /inspections` | 未关闭巡检列表 + 名额占用 |
+| `GET /inspections/quota`（`/config`） | 去重保留记录数、引用合计、上限与每条记录引用数 |
+| `PUT /inspections/config` | 运行时调整 `max_records` 上限 |
+| `GET /inspections/{id}?page=N` | 重读巡检某一页（快照不变；别名 `/page`、`/pages/N`、`/items`） |
+| `POST /inspections/page` | RPC 风格翻页，body 带 `inspection_id`/`cursor` 与 `page` |
+| `DELETE /inspections/{id}` | 关闭巡检、作废游标，只释放无其他巡检引用的名额（`POST .../close` 别名） |
+| `GET /state` | 全量状态（桶表、连接、例外矩阵、巡检名额） |
 | `POST /reset` | 清空连接并恢复默认/指定桶表 |
 | `GET /health`、`GET /` | 健康检查 / 接口索引 |
 
@@ -165,6 +216,10 @@ curl -X POST localhost:8000/rebalance -H 'Content-Type: application/json' \
 - `tests/test_concurrency.py`：启动 **真实 uvicorn 子进程**，用多线程 +
   栅栏压测：256 条并发不同连接接入、32 并发同号竞争、并发结束同一连接、
   接入/结束喧嚣下连续 25 次改表的不变量、选表窗口翻转判定。
+- `tests/test_inspections.py`（20 项）：巡检快照排序/分页、固化例外标记、
+  变动/重接/改表/reset 后旧游标不变、同号重接分记录、超额原子拒绝、
+  多巡检共用只算一条、关闭时按引用计数回收、32 线程并发开启的名额核算、
+  TestClient HTTP/别名/409 以及真实 uvicorn 上的 24 并发开启+并发关闭。
 
 > 说明：并发栅栏的参与方数必须整除任务数（本仓库踩过 `Barrier(32)` 配 240
 > 个任务导致最后 16 个任务永久等待的测试自身缺陷，已修正为 256）。
